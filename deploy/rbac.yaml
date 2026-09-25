@@ -1,0 +1,54 @@
+# The agent's identity and its ceiling.
+#
+# This file is the containment boundary for the whole project. The graph, the tools and the
+# prompts are all advisory: a tool that tries to delete a pod fails HERE, at the API server,
+# regardless of what the model decided. Nothing below grants a write verb, and that is the
+# property the verify script asserts rather than describes.
+#
+# Read verbs only: get, list, watch. No create, update, patch, delete, deletecollection.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: triage-agent
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: triage-reader
+  namespace: default
+rules:
+  # get_pods, describe_pod
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+
+  # get_pod_logs. `pods/log` is a SUBRESOURCE and needs its own rule -- granting "pods" does
+  # NOT grant it. See deploy/rbac-nolog.yaml for the subject that proves the two are separable.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+
+  # describe_pod's event tail, which is usually where a CrashLoopBackOff explains itself
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+
+  # top_pods. k3s bundles metrics-server, so this returns real numbers.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: triage-reader-binding
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: triage-agent
+    namespace: default
+roleRef:
+  kind: Role
+  name: triage-reader
+  apiGroup: rbac.authorization.k8s.io

@@ -1,0 +1,51 @@
+# A SECOND, DELIBERATELY CRIPPLED SUBJECT. This is a test fixture, not a deployment.
+#
+# It exists to produce one specific state that is otherwise hard to reach: a caller that can see
+# a pod, see that the pod is unhealthy, and CANNOT read its logs. That state is the third cause of
+# an empty log read, and it is the one that makes the other two indistinguishable:
+#
+#   1. the container ran and logged nothing
+#   2. the container never started, so there is nothing to log
+#   3. we were refused, and the log may be full of the answer
+#
+# All three hand back an empty string. An agent that cannot tell them apart reports a broken
+# workload as healthy. get_pod_logs must therefore distinguish them in its RESULT SHAPE, and this
+# subject is how case 3 gets tested for real instead of with a mocked 403.
+#
+# Identical to triage-reader EXCEPT the pods/log rule is absent.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: triage-agent-nolog
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: triage-reader-nolog
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  # NO pods/log rule. This omission is the entire point of the file; do not "fix" it.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: triage-reader-nolog-binding
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: triage-agent-nolog
+    namespace: default
+roleRef:
+  kind: Role
+  name: triage-reader-nolog
+  apiGroup: rbac.authorization.k8s.io
