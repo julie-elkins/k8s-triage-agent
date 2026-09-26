@@ -1,0 +1,51 @@
+# A THIRD CRIPPLED SUBJECT. Test fixture, not a deployment.
+#
+# Why a third one rather than widening the second: each fixture subject omits EXACTLY ONE rule, so a
+# refusal it produces can only be caused by that rule. A single subject missing both logs and events
+# would produce a 403 on either read and prove neither.
+#
+# This one can get a pod but cannot list its events. That reaches the case where describe_pod
+# SUCCEEDS and its event tail is refused -- and for a pod that cannot pull its image, the reason
+# exists ONLY in the events. So this subject sees a pod that looks structurally fine and has no
+# access to the single field that says what is wrong with it. `events_outcome` exists for this.
+#
+# Without this file the assertion covering that branch SKIPS, and a skipped absence test is the
+# project's own failure mode committed in its own test suite.
+#
+#   kubectl apply -f deploy/rbac-noevents.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: triage-agent-noevents
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: triage-reader-noevents
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # NO events rule. This omission is the entire point of the file; do not "fix" it.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: triage-reader-noevents-binding
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: triage-agent-noevents
+    namespace: default
+roleRef:
+  kind: Role
+  name: triage-reader-noevents
+  apiGroup: rbac.authorization.k8s.io

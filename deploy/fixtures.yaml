@@ -1,0 +1,67 @@
+# Test fixtures. Three pods, each producing ONE of the log-read outcomes that look alike.
+#
+# The tests in tests/test_live_log_outcomes.py assert that the four look-alike outcomes come back
+# as four DIFFERENT enum members. That needs a cluster where all four are actually reachable, and
+# the fourth (FORBIDDEN) comes from the degraded service account in rbac-nolog.yaml rather than
+# from a pod.
+#
+#   quiet-pod      Running, writes nothing        -> HTTP 200, zero bytes  -> CONTAINER_LOGGED_NOTHING
+#   chatty-pod     Running, writes one line      -> HTTP 200, >0 bytes    -> LOGS_RETURNED
+#   never-starts   ImagePullBackOff, no stream   -> HTTP 400              -> CONTAINER_NEVER_STARTED
+#   (no pod)       a name that does not exist    -> HTTP 404              -> POD_NOT_FOUND
+#   (any pod, read as triage-agent-nolog)        -> HTTP 403              -> FORBIDDEN
+#
+# `never-starts` DELIBERATELY references an image that cannot be pulled. Do not "fix" the image
+# name: an unpullable image is the only cheap way to get a pod with no log stream, and it is the
+# outcome most likely to be misreported as healthy silence.
+#
+# These are synthetic and disposable. Apply them into a throwaway local cluster, never a shared
+# one -- `never-starts` will retry its pull forever and shows up in anyone's alert on
+# ImagePullBackOff.
+#
+#   kubectl apply -f deploy/fixtures.yaml
+#   kubectl wait --for=condition=Ready pod/quiet-pod pod/chatty-pod --timeout=60s
+#   kubectl delete -f deploy/fixtures.yaml
+#
+# `kubectl wait` deliberately does NOT name never-starts: it will never be Ready, and waiting on
+# it is a 60-second pause followed by a failure that reads like a broken fixture.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: quiet-pod
+  labels:
+    app.kubernetes.io/part-of: k8s-triage-agent-fixtures
+spec:
+  restartPolicy: Never
+  containers:
+    - name: quiet
+      image: busybox:1.36
+      # Writes NOTHING to stdout or stderr. This is the pod whose empty log is honest.
+      args: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: chatty-pod
+  labels:
+    app.kubernetes.io/part-of: k8s-triage-agent-fixtures
+spec:
+  restartPolicy: Never
+  containers:
+    - name: chatty
+      image: busybox:1.36
+      args: ["sh", "-c", "echo hello from the container; sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: never-starts
+  labels:
+    app.kubernetes.io/part-of: k8s-triage-agent-fixtures
+spec:
+  restartPolicy: Never
+  containers:
+    - name: never-starts
+      # Unpullable ON PURPOSE. See the header.
+      image: this-image-does-not-exist-xyzzy:latest

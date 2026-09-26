@@ -3,13 +3,24 @@ name = "k8s-triage-agent"
 version = "0.0.1"
 description = "A read-only Kubernetes triage agent that reports what it could not check."
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+  # Major versions pinned, `uv.lock` committed. The Kubernetes client is the one that matters most:
+  # `Cluster.read_pod_log` depends on a MEASURED quirk of its deserialiser (see that docstring), so
+  # a major bump needs the measurement re-run rather than a green suite.
+  "kubernetes>=36,<37",
+  "pydantic>=2,<3",
+  "mcp>=1,<2",
+]
 
-# Runtime dependencies (LangGraph, the Kubernetes client) are added in the phase that first needs
-# them, pinned then against what is actually installed. Declaring them now would pin a guess.
+# LangGraph is added in Phase 3, the phase that first needs it, pinned then against what is
+# actually installed. Declaring it now would pin a guess.
 
 [project.optional-dependencies]
 dev = [
+  # anyio ships its OWN pytest plugin, which is what `@pytest.mark.anyio` in tests/test_protocol.py
+  # uses. There is a `pytest-anyio` on PyPI at version 0.0.0 -- it is a placeholder, installs no
+  # plugin, and adding it makes the async tests silently fail to run rather than error.
+  "anyio>=4,<5",
   "pytest>=8,<9",
   "pyyaml>=6,<7",
 ]
@@ -26,3 +37,8 @@ testpaths = ["tests"]
 # Surface skips. A skipped test reads as a passing suite in the summary line, and an absence test
 # that silently skips is the exact failure this project is about.
 addopts = "-ra --strict-markers"
+markers = [
+  # Declared here rather than in a pytest_configure hook -- see the note in tests/conftest.py for
+  # why the hook's mandatory `config` parameter is a problem in that file specifically.
+  "live: needs a reachable Kubernetes API server and deploy/fixtures.yaml applied",
+]

@@ -1,0 +1,57 @@
+# A FOURTH CRIPPLED SUBJECT. Test fixture, not a deployment.
+#
+# This one is a CLUSTER-WIDE pod reader that cannot read Namespace objects. That combination is what
+# reaches PodListOutcome.NAMESPACE_EMPTY_OR_ABSENT, and nothing else does:
+#
+#   * triage-agent (namespaced Role) gets 403 on the pod LIST for any namespace but its own, so it
+#     never reaches the zero-pods branch elsewhere at all.
+#   * an admin reads Namespaces fine, so it always CONFIRMS existence and never leaves it open.
+#
+# So the open case needs a subject that can list pods in a namespace and still cannot say whether
+# that namespace exists. `pods` and `namespaces` are different resources, and cluster-wide access to
+# the first grants nothing on the second.
+#
+# THE CLUSTERROLE IS DELIBERATE AND IS NOT A WIDENING OF THE PROJECT'S CEILING. The shipped agent
+# runs under the namespaced Role in rbac.yaml; this subject exists only so a test can reach a branch
+# that Role cannot. Do not bind the real ServiceAccount to it, and do not copy it into a deployment.
+# It is still read-only -- get and list, no write verb, no wildcard -- which the manifest tests
+# enforce across every file in this directory.
+#
+#   kubectl apply -f deploy/rbac-nonamespaces.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: triage-agent-nonamespaces
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: triage-reader-nonamespaces
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+  # NO `namespaces` rule. This omission is the entire point of the file; do not "fix" it.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: triage-reader-nonamespaces-binding
+subjects:
+  - kind: ServiceAccount
+    name: triage-agent-nonamespaces
+    namespace: default
+roleRef:
+  kind: ClusterRole
+  name: triage-reader-nonamespaces
+  apiGroup: rbac.authorization.k8s.io

@@ -8,11 +8,15 @@
 #   2. the container never started, so there is nothing to log
 #   3. we were refused, and the log may be full of the answer
 #
-# All three hand back an empty string. An agent that cannot tell them apart reports a broken
-# workload as healthy. get_pod_logs must therefore distinguish them in its RESULT SHAPE, and this
+# All three hand back the same EMPTY TEXT once a wrapper is done with them -- but not the same HTTP
+# response. MEASURED 2026-09-26 against k3s v1.34.1: case 1 is 200 with zero bytes, case 2 is 400,
+# case 3 is 403. The collapse is introduced by the wrapper, not inherited from Kubernetes, which
+# means it is entirely preventable: get_pod_logs distinguishes them in its RESULT SHAPE, and this
 # subject is how case 3 gets tested for real instead of with a mocked 403.
 #
-# Identical to triage-reader EXCEPT the pods/log rule is absent.
+# Identical to triage-reader EXCEPT the pods/log rule is absent. Deliberately KEEPS the events rule,
+# so a 403 on a log read isolates the pods/log rule rather than proving the subject has no access at
+# all. The events-refused case needs its own subject: deploy/rbac-noevents.yaml.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
