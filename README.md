@@ -3,12 +3,13 @@
 A read-only Kubernetes triage agent built on LangGraph, whose design goal is **reporting what it
 could not check**.
 
-> **Status: in progress.** The RBAC ceiling, the four read-only tools and the LangGraph graph are
-> done, with their absence tests, a stdio protocol test, a checkpointer and a human approval gate
-> (phases 1–3 of 6). It has not yet been driven against a deliberately planted incident, and its
-> accuracy has no measured floor — both are later phases, and until they land the claim here is
-> about the *shape* of the answer, not its hit rate. Nothing here has run in production, and the
-> README will say so until it has.
+> **Status: in progress.** The RBAC ceiling, the four read-only tools, the LangGraph graph and one
+> planted incident driven end to end are done, with their absence tests, a stdio protocol test, a
+> checkpointer and a human approval gate (phases 1–4 of 6). **Its accuracy has a floor, not a
+> score:** four labelled pods, on which it is right four times and the trivial always-broken
+> baseline is right twice. Four cases cannot bound a hit rate and no percentage is computed from
+> them anywhere — what they rule out is that the trivial policy would have done as well. Nothing
+> here has run in production, and the README will say so until it has.
 
 ## The problem it is actually about
 
@@ -391,6 +392,112 @@ test that proves it by recording the first process's pid in state and finding it
 second process emits, which is the only honest form of "provably the same run". A same-process
 resume cannot distinguish a restored checkpoint from a graph that simply kept going.
 
+## One real incident, end to end
+
+The milestone the build exists to reach: a genuine `CrashLoopBackOff`, planted in
+`deploy/fixtures.yaml` rather than conjured with `kubectl run`, driven through the whole graph to the
+approval gate. `crashloop-pod` runs a container that echoes one line to stdout, one to stderr, and
+exits 1 on an unresolvable `DATABASE_URL`. It is the only fixture with `restartPolicy: Always` —
+under `Never` a container exiting 1 goes to phase `Failed` with `restartCount` 0 and there is no
+crash loop to find at all.
+
+```sh
+export KUBECONFIG=~/.kube/k3s-finch.yaml
+python -m k8s_triage.cli --pod crashloop-pod --decline
+```
+
+```
+VERDICT: BROKEN
+crashloop-pod in default is not running: CrashLoopBackOff.
+
+Namespace: default   Target pod: crashloop-pod
+
+WHAT WAS READ
+  - get_pods: crashloop-pod phase=Running ready=0/1 restarts=15 containers={'checkout-api': 'CrashLoopBackOff'}
+  - get_pods: container waiting reason(s) CrashLoopBackOff -- positive evidence of a fault
+  - get_pod_logs: logs_returned, 126 bytes, last 2 of 2 line(s): 'starting checkout-api' / 'FATAL: cannot resolve database host from DATABASE_URL=postgres://nonexistent-host.invalid:5432/checkout'
+  - describe_pod events (3 of 5 shown): Normal Created: Created container: checkout-api | Normal Pulled: Container image "busybox:1.36" already present on machine | Warning BackOff: Back-off restarting failed container checkout-api in pod crashloop-pod_default(9cfacaa4-...)
+  - top_pods: metrics_returned, chatty-pod cpu=38774n mem=360Ki, quiet-pod cpu=49079n mem=368Ki
+
+WHAT THIS REPORT CANNOT TELL YOU
+  - Whether resource pressure is involved for crashloop-pod specifically: the namespace metrics read succeeded and returned 2 pod(s), but crashloop-pod was NOT among them. A pod whose container is not currently running is unmeasured, which is not the same as measured at zero.
+
+================================================================================================
+PAUSED AT THE APPROVAL GATE. The graph is checkpointed; nothing below this point has run.
+================================================================================================
+
+Decision: DECLINE (from the --decline flag, not typed by a human)
+
+DECLINED -- no action taken. The findings above stand as the deliverable.
+```
+
+Four things in that output are there because driving a real incident found them missing, and all four
+shipped green through phase 3. Each is now a named regression test.
+
+**`last 2 of 2 line(s)`, not the last line.** The report rendered `splitlines()[-1]`. The container
+writes to both streams, they interleave by flush order, and the `FATAL` line naming the cause was the
+last one on roughly half of all runs — so the deliverable was nondeterministically missing its
+answer, with the verdict still correct and still `BROKEN`.
+
+**`(3 of 5 shown)`, and the `Warning` is one of the three.** The report showed `events[-3:]`, which on
+a pod mid-restart is three `Normal`s: the one `Warning` explaining the restarts fell off the end. The
+fix selects Warnings first and by **index** rather than by value, because two events can carry
+byte-identical text and a value filter collapses them.
+
+**The metrics withholding.** `top_pods` succeeded, returned two pods, and did not include the one
+under investigation — metrics-server does not measure a container that is not currently up. A
+successful read that missed its target had been reported as evidence about the target. Every
+crash-looping pod and every young pod lands in that case, which is to say exactly the pods anyone is
+triaging.
+
+**`NO_PROBLEM_FOUND` was unreachable.** Not "rare" — *unreachable*, against any real pod, in two
+separate ways. `describe_pod` reports a field it read and found unset in `fields_unavailable`, and
+the join withheld on every entry there, so the two optional fields that are unset on every plain pod
+kept `withheld` non-empty forever. And an empty event list was withheld on unconditionally, while
+Kubernetes **expires** events after `--event-ttl` (default 1h) — so the hedge also fired on every pod
+older than an hour, which in a real cluster is nearly all of them.
+
+That second one is the phase's most useful finding, because of how it surfaced. The suite was green
+for the first hour after every fixture apply and went red at 62 minutes. What it had was a passing
+*window*, not a passing property, and no amount of re-running inside the window would have shown it.
+The fix dates the pod: expiry explains silence on an old pod, nothing explains it on a young one, and
+an undateable pod is a third answer rather than a default.
+
+```
+VERDICT: NO_PROBLEM_FOUND
+No problem found with quiet-pod in default. Every check ran and was interpretable.
+...
+  - describe_pod events: none recorded, and the pod is 4590s old against an assumed 3600s retention window, so its early history has EXPIRED rather than been read as empty. Nothing from the first minutes of this pod's life is in reach of this report.
+
+WHAT THIS REPORT CANNOT TELL YOU
+  (nothing -- every check ran and was interpretable)
+```
+
+The expired history is still **disclosed** — it just no longer blocks a conclusion. Withholding on it
+and not mentioning it are two different failures, and the second one is a report that read no history
+and does not say so.
+
+### Its accuracy has a floor, not a score
+
+Four labelled pods, and the agent is right on four of them:
+
+| pod | label | what makes it that |
+|---|---|---|
+| `crashloop-pod` | BROKEN | container exits 1; `CrashLoopBackOff` and a climbing restart count |
+| `never-starts` | BROKEN | unpullable image; the reason is **only** in the events |
+| `quiet-pod` | NO_PROBLEM_FOUND | running, ready, and it has never written to stdout |
+| `chatty-pod` | NO_PROBLEM_FOUND | running, ready, and noisy |
+
+**Four cases cannot bound a hit rate, and no percentage is computed from them anywhere.** What the
+corpus can do is falsify one specific claim in both directions, which is why the baseline is in the
+test: an "always answer BROKEN" agent scores 2 of 4 here *by construction*, so 4 of 4 is not a
+restatement of "the labels were easy". `quiet-pod` and `chatty-pod` are both NO_PROBLEM_FOUND on
+purpose — a corpus where every healthy pod looks identical cannot separate an agent from a coin.
+
+The honest reading is that this is a floor under a demonstration, not a measured accuracy. A real
+evaluation needs a corpus where the labels are contested, and phase 5's two-arm null run is the first
+step towards one.
+
 ## Reproducing the cluster
 
 Needs a container runtime — [Finch](https://github.com/runfinch/finch) or Docker. Substitute
@@ -425,7 +532,8 @@ kubectl apply -f deploy/fixtures.yaml
 
 Apply the fixtures from that file rather than with `kubectl run`, which names the container after
 the pod: the tests assert container names, and hand-made pods drift from the committed manifest
-silently. Do not `kubectl wait` on `never-starts` — it is *supposed* never to become ready.
+silently. Do not `kubectl wait` on `never-starts` or on `crashloop-pod` — the first is *supposed*
+never to become ready, and the second is supposed never to stay up.
 
 **Then wait for the first metrics scrape before running the suite.** A pod younger than
 metrics-server's scrape interval is absent from `top_pods` entirely rather than reported at zero,
@@ -453,6 +561,15 @@ and nothing in the suite asserts a terminated pod at all — so the shelf life w
 now block forever on `tail -f /dev/null` and the re-apply step is gone. Do not reintroduce a bounded
 `sleep`; `deploy/fixtures.yaml` says so at more length, including why it is not `sleep infinity`.
 
+**A pod's EVENTS have a shelf life that no manifest can change, and that one belongs in the code.**
+Kubernetes expires events after the API server's `--event-ttl`, default one hour, so an hour after
+the apply `quiet-pod` and `chatty-pod` have none at all. That used to make `NO_PROBLEM_FOUND`
+unreachable for them, which is documented above as the phase-4 defect with a fuse on it. It is fixed
+in `diagnose` rather than worked around here: expiry accounts for an old pod's silence and nothing
+accounts for a young one's. So there is no re-apply step and no age ceiling on a live run — but if a
+report ever hedges on a missing event list for a pod that is plainly old, that is the defect back,
+not a fixture problem.
+
 Pod ages are still the first thing to read on a red live run, since a deleted or evicted fixture
 produces the same shape:
 
@@ -464,8 +581,8 @@ kubectl get pods
 
 ```sh
 uv sync --extra dev
-./scripts/run-tests.sh            # needs a cluster; 143 tests, 0 skipped
-./scripts/run-tests.sh --offline  # no cluster; 108 run, 35 skip with reasons
+./scripts/run-tests.sh            # needs a cluster; 163 tests, 0 skipped
+./scripts/run-tests.sh --offline  # no cluster; 120 run, 43 skip with reasons
 ```
 
 **Run the script, not bare `pytest`.** A green `pytest` here can mean the absence tests never ran:
@@ -480,13 +597,23 @@ I/O, which is a real property of the tools rather than a testing convenience, an
 subprocess over stdio with `KUBECONFIG` and `HOME` pointed at paths that do not exist, and asserts
 that it cannot reach a cluster before asserting that it refuses anyway.
 
-Mutation coverage is two harnesses outside the repo (26 mutants for the tools, 37 for the graph and
-the checkpointer, all killed). They are not committed here because they rewrite `src/` in place; what each one
-checks at the end is that `src/` is byte-identical to where it started. They are deliberately
-separate: the tool mutants collapse a distinction *inside* one call, the graph mutants collapse one
-in the **join** — a section that was never read reported as a section that was read and found clean.
-That second failure is invisible to every per-tool test, because every tool involved returned
-exactly what it was asked for.
+Mutation coverage is three harnesses outside the repo (26 mutants for the tools, 37 for the graph and
+the checkpointer, 22 for the incident, the report's sampling and the CLI — 85, all killed). They are
+not committed here because they rewrite `src/` in place; what each one checks at the end is that
+`src/` is byte-identical to where it started. They are deliberately separate, because each set
+collapses a distinction at a different level. The tool mutants collapse one *inside* a single call.
+The graph mutants collapse one in the **join** — a section that was never read reported as a section
+that was read and found clean, which is invisible to every per-tool test because every tool involved
+returned exactly what it was asked for. The incident mutants collapse a **sample into a census**: an
+event list shown without saying how many events there were, a log excerpt without its line count, a
+namespace-wide metrics read presented as a measurement of one pod.
+
+Two results from that third run are worth stating because they are the argument for bothering. Six
+of its twenty-two mutants are killed by exactly one test each, all six written this phase. And on
+its first run two mutants survived — one of them the original defect, re-inserted: a test asserting
+`"of 2 line(s)"` appeared in the report passed while the report showed one line of two, because the
+denominator is computed from the log and stays right when the numerator is wrong. The test was
+passing on a coin flip. That is the failure the harness is for; the suite could not have told me.
 
 ## Scope, honestly
 

@@ -1,4 +1,5 @@
-# Test fixtures. Three pods, each producing ONE of the log-read outcomes that look alike.
+# Test fixtures. Four pods: three producing one each of the log-read outcomes that look alike, plus
+# one planted incident.
 #
 # The tests in tests/test_live_log_outcomes.py assert that the four look-alike outcomes come back
 # as four DIFFERENT enum members. That needs a cluster where all four are actually reachable, and
@@ -10,6 +11,9 @@
 #   never-starts   ImagePullBackOff, no stream   -> HTTP 400              -> CONTAINER_NEVER_STARTED
 #   (no pod)       a name that does not exist    -> HTTP 404              -> POD_NOT_FOUND
 #   (any pod, read as triage-agent-nolog)        -> HTTP 403              -> FORBIDDEN
+#
+# `crashloop-pod` is the PLANTED INCIDENT the graph is driven against end to end (phase 4). It is
+# also the labelled corpus's only crash case, so it is the pod a trivially wrong baseline gets right.
 #
 # `never-starts` DELIBERATELY references an image that cannot be pulled. Do not "fix" the image
 # name: an unpullable image is the only cheap way to get a pod with no log stream, and it is the
@@ -29,6 +33,29 @@
 # after any apply, and a pod younger than metrics-server's scrape interval is absent from `top_pods`
 # entirely. That is correct behaviour -- it is what `NO_PODS_MEASURED` documents -- so the remedy is
 # to wait for the first scrape before running the suite, which the README's apply block does.
+#
+# `crashloop-pod` IS THE ONE POD WITH `restartPolicy: Always`, and that is not an oversight. A
+# container that exits 1 under `Never` goes to phase `Failed` and STAYS there with restartCount 0 --
+# no restarts, no backoff, and no `CrashLoopBackOff` anywhere, because nothing ever retries it. The
+# waiting reason this fixture exists to produce only appears because the kubelet keeps restarting the
+# container and then throttles itself. Change the policy and the pod still looks broken to a human
+# while producing none of the signals the tests assert.
+#
+# TWO MEASURED THINGS ABOUT IT, both 2026-09-26 on k3s 1.34, and both counter-intuitive:
+#
+#   1. `phase` READS `Running` THE WHOLE TIME. Not `Failed`, not `Pending` -- a pod whose container
+#      has never once stayed up reports `phase=Running` because at least one container is present and
+#      the pod is not terminal. This is the single best argument in the repo for the outcome-enum
+#      contract: the most obvious field to branch on says the workload is fine.
+#   2. `container_states` FLICKERS between `CrashLoopBackOff` and `Error`. The waiting reason is only
+#      set while the kubelet is sitting out the backoff; in between it restarts the container, which
+#      terminates with `reason: Error`, and `Error` is NOT in `BROKEN_WAITING_REASONS`. So at a
+#      randomly sampled instant the ONLY positive evidence may be `restarts > 0`. Two consequences:
+#      the restart-count branch of `_verdict` is load-bearing rather than a nicety, and a test that
+#      requires the string `CrashLoopBackOff` in one unretried sample is FLAKY BY CONSTRUCTION. Poll
+#      for it, as tests/test_live_incident.py does. The flicker settles as the backoff grows towards
+#      its 5-minute ceiling, so it is worst in the first minute after the apply -- which is the same
+#      window as the metrics scrape wait above, not a second thing to wait for.
 #
 # These are synthetic and disposable. Apply them into a throwaway local cluster, never a shared
 # one -- `never-starts` will retry its pull forever and shows up in anyone's alert on
@@ -69,6 +96,33 @@ spec:
       image: busybox:1.36
       # One line, then block forever. See THE COMMAND MUST NOT EXIT in the header.
       args: ["sh", "-c", "echo hello from the container; tail -f /dev/null"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crashloop-pod
+  labels:
+    app.kubernetes.io/part-of: k8s-triage-agent-fixtures
+spec:
+  # ALWAYS, not Never -- see the header. Under Never this pod produces no CrashLoopBackOff at all.
+  restartPolicy: Always
+  containers:
+    - name: checkout-api
+      image: busybox:1.36
+      # A misconfigured dependency, which is the commonest real cause of this shape: the container
+      # reads its config, finds it unusable, and exits non-zero. The env var is deliberately present
+      # and WRONG rather than absent -- an absent variable makes the shell expand it to the empty
+      # string, and the log line then reads as a bug in the fixture instead of a bad config value.
+      env:
+        - name: DATABASE_URL
+          value: "postgres://nonexistent-host.invalid:5432/checkout"
+      args:
+        - sh
+        - -c
+        - |
+          echo "starting checkout-api"
+          echo "FATAL: cannot resolve database host from DATABASE_URL=$DATABASE_URL" >&2
+          exit 1
 ---
 apiVersion: v1
 kind: Pod

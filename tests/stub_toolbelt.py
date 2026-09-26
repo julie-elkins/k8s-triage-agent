@@ -105,6 +105,12 @@ def described(
     events: list[str] | None = None,
     events_outcome: str = "events_read",
     fields_unavailable: dict[str, str] | None = None,
+    # `fields` and `fields_read` are overridable because the difference BETWEEN them is a contract
+    # distinction with its own branch in the join: a name in `fields_read` but not in `fields` was
+    # read and found UNSET, which is knowledge, while a name in neither was never readable at all.
+    # A stub that always supplies the same pair cannot express the second case.
+    fields: dict[str, object] | None = None,
+    fields_read: list[str] | None = None,
     pod_name: str = "api-7d9",
     namespace: str = "demo",
 ) -> DescribeResult:
@@ -112,8 +118,8 @@ def described(
         outcome=outcome,
         pod=pod_name,
         namespace=namespace,
-        fields={"image": "stub:1"},
-        fields_read=["image"],
+        fields={"image": "stub:1"} if fields is None else fields,
+        fields_read=["image"] if fields_read is None else fields_read,
         fields_unavailable=fields_unavailable or {},
         events=events or [],
         events_outcome=events_outcome,

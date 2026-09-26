@@ -13,6 +13,8 @@ a branch raising a socket error mid-fan-out -- cannot be produced on demand by a
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from langgraph.graph import END, START
 
@@ -27,6 +29,7 @@ from k8s_triage.contracts import (
 )
 from k8s_triage.graph import (
     SECTIONS,
+    _events_for_report,
     build_graph,
     compile_graph,
     initial_state,
@@ -473,13 +476,189 @@ def test_an_absent_metrics_server_is_not_read_as_resource_usage_being_fine():
 
 
 def test_refused_events_are_not_read_as_a_pod_with_nothing_wrong():
-    """Events are a separate permission from pods, so an empty event list needs its own outcome."""
+    """Events are a separate permission from pods, so an empty event list needs its own outcome.
+
+    `fields_unavailable` carries the refusal too, because the real tool populates it that way and an
+    earlier version of this stub did not. That gap was not cosmetic: it is how a change to the
+    withholding rule could pass here while dropping a refused event read live. A stub that omits a
+    key the tool always sets is the stub deciding in advance what the tool returns.
+    """
     belt = StubToolbelt(
-        describe_result=described(events=[], events_outcome="forbidden")
+        describe_result=described(
+            events=[],
+            events_outcome="forbidden",
+            fields_unavailable={"events": "event read failed with 403"},
+        )
     )
     state, _, _ = run(belt)
     assert any("events" in w for w in state["findings"].withheld)
     assert state["findings"].verdict is not HealthVerdict.NO_PROBLEM_FOUND
+
+
+def test_the_report_keeps_warning_events_and_drops_normal_ones():
+    """The report holds three events. WHICH three is a decision, and the naive one was wrong.
+
+    `events[-3:]` dropped the single `Warning` on a crash-looping pod, because the three most recent
+    events are the current restart's Normals -- measured on a real pod, not hypothesised. Pinned here
+    as a pure function on a hand-built list so the ordering does not have to be waited for; the live
+    counterpart in test_live_incident.py checks the same property against the real kubelet.
+    """
+    events = [
+        "Warning BackOff: Back-off restarting failed container app",
+        "Normal Pulled: image already present",
+        "Normal Created: Created container: app",
+        "Normal Started: Started container app",
+    ]
+    shown, warnings_omitted = _events_for_report(events)
+    assert events[0] in shown, "the Warning was dropped in favour of three Normal events"
+    assert len(shown) == 3
+    assert warnings_omitted == 0
+    assert shown == [e for e in events if e in shown], "event order was not preserved"
+    # The naive version this replaced, spelled out so the test says what it is defending against.
+    assert events[0] not in events[-3:]
+
+
+def test_warnings_that_do_not_fit_the_report_are_counted_rather_than_dropped_quietly():
+    """More Warnings than the report holds is the one case where the omission IS withheld on.
+
+    A dropped Normal is not a gap -- every healthy pod has four events, so hedging on that would
+    make NO_PROBLEM_FOUND unreachable, which was a real defect once. A dropped Warning is a gap,
+    because the ones shown are then not necessarily the ones that matter.
+    """
+    events = [f"Warning Failed: attempt {i} failed" for i in range(5)]
+    shown, warnings_omitted = _events_for_report(events)
+    assert len(shown) == 3
+    assert warnings_omitted == 2
+    assert all(e.startswith("Warning") for e in shown)
+
+    belt = StubToolbelt(describe_result=described(events=events))
+    state, _, _ = run(belt)
+    findings: Findings = state["findings"]
+    assert any("Warning event(s) that did not fit" in w for w in findings.withheld), (
+        f"two Warning events did not fit and nothing said so: {findings.withheld}"
+    )
+    assert not findings.may_claim_healthy
+
+
+def _no_events_findings(start_time: str | None) -> Findings:
+    """Run the join against a pod that recorded no events, started at `start_time`."""
+    fields: dict[str, object] = {"image": "stub:1"}
+    if start_time is not None:
+        fields["start_time"] = start_time
+    return make_diagnose()(
+        {
+            "namespace": "demo",
+            "target_pod": "api-7d9",
+            "pods": None,
+            "description": described(
+                events=[],
+                events_outcome="no_events_recorded",
+                fields=fields,
+                fields_read=["image", "start_time"],
+            ),
+            "logs": None,
+            "metrics": None,
+            "sections_unavailable": {},
+        }
+    )["findings"]
+
+
+def test_an_empty_event_list_is_a_gap_on_a_young_pod_and_expiry_on_an_old_one():
+    """Kubernetes EXPIRES events, so "no events" means two different things at two different ages.
+
+    This is the third measured defect of phase 4 and the one with a fuse on it: the join withheld on
+    an empty event list unconditionally, which is correct for a pod that should still have its
+    Scheduled/Pulled/Created/Started events and wrong for every pod in a real cluster older than the
+    retention window -- which is nearly all of them. The suite was green for the first hour after
+    each fixture apply and went red at 62 minutes, so what it had was a passing WINDOW, not a
+    passing property. Both ages are asserted here because pinning only the old-pod side would pass
+    on a join that never withholds at all.
+    """
+    now = datetime.now(timezone.utc)
+
+    young = _no_events_findings((now - timedelta(minutes=2)).isoformat())
+    assert any("younger than the assumed" in w for w in young.withheld), (
+        f"a two-minute-old pod recorded no events at all and nothing said so. Expiry cannot account "
+        f"for that, so it is a gap: {young.withheld}"
+    )
+    assert not young.may_claim_healthy
+
+    old = _no_events_findings((now - timedelta(days=3)).isoformat())
+    assert not any("event" in w.lower() for w in old.withheld), (
+        f"a three-day-old pod was hedged for having no events, which every pod older than the "
+        f"retention window has. A hedge that fires on almost every real pod carries no "
+        f"information: {old.withheld}"
+    )
+    # The absence is still DISCLOSED -- it just does not block a conclusion. Not withholding and not
+    # mentioning would be the other failure: a report that read no history and does not say so.
+    assert any("EXPIRED" in e for e in old.evidence), (
+        f"the expired history is neither withheld on nor mentioned, so the report is quietly "
+        f"missing the pod's first minutes: {old.evidence}"
+    )
+
+
+def test_a_pod_that_cannot_be_dated_is_withheld_on_rather_than_assumed_old():
+    """`start_time` absent is a THIRD answer, and the unsafe default is "old".
+
+    A pod with no `start_time` has not been scheduled, which is exactly the population most likely
+    to be broken -- so guessing the branch that permits NO_PROBLEM_FOUND is the wrong guess in the
+    one case it gets taken.
+    """
+    undateable = _no_events_findings(None)
+    assert any("without a start time" in w for w in undateable.withheld), (
+        f"an undateable pod's empty event list was resolved one way or the other instead of being "
+        f"reported as undecidable: {undateable.withheld}"
+    )
+    assert not undateable.may_claim_healthy
+
+
+def test_an_unset_field_is_knowledge_and_an_unreadable_one_is_a_gap():
+    """`fields_unavailable` holds two different facts, and the join must withhold on only one.
+
+    A field in `fields_read` but absent from `fields` was READ AND FOUND UNSET -- that is an answer.
+    A field in neither could not be read at all -- that is a gap. `describe_pod` puts a reason in
+    `fields_unavailable` for both, which is deliberate and pinned in the live suite, so the join
+    cannot use the presence of a key as the signal.
+
+    Both directions are asserted in ONE test on purpose. Withholding on everything was the real
+    defect (`NO_PROBLEM_FOUND` was unreachable against any pod, because `image_pull_secrets` and
+    `owner` are unset on every plain pod and the hedge therefore fired unconditionally). But the
+    OPPOSITE mistake -- trusting `fields_unavailable` wholesale -- is behaviourally invisible against
+    any real plain pod, because the only keys those pods report are ones the correct code already
+    skips. MEASURED while mutation-testing this phase: `set(fields_read) - set(fields)` widened to
+    `set(fields_unavailable)` SURVIVED the whole live suite. Nothing but a hand-built pair separates
+    them, which is the one job a stub does better than a cluster.
+    """
+    description = described(
+        fields={"image": "stub:1"},
+        # `owner` was asked for and there was none; `image_pull_secrets` could not be read.
+        fields_read=["image", "owner"],
+        fields_unavailable={
+            "owner": "no ownerReferences on this pod",
+            "image_pull_secrets": "spec read was refused",
+        },
+    )
+    findings: Findings = make_diagnose()(
+        {
+            "namespace": "demo",
+            "target_pod": "api-7d9",
+            "pods": None,
+            "description": description,
+            "logs": None,
+            "metrics": None,
+            "sections_unavailable": {},
+        }
+    )["findings"]
+
+    withheld = " || ".join(findings.withheld)
+    assert "image_pull_secrets" in withheld, (
+        f"a field that could not be read produced no withholding, so the report claims more than it "
+        f"read: {findings.withheld}"
+    )
+    assert "owner" not in withheld, (
+        f"a field that was read and found unset was withheld on. Every plain pod has an unset "
+        f"`owner`, so this hedge fires on all of them and stops meaning anything: {findings.withheld}"
+    )
 
 
 def test_a_crash_looping_container_is_broken_even_when_other_branches_are_unavailable():

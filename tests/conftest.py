@@ -25,14 +25,18 @@ from kubernetes.client.rest import ApiException
 from k8s_triage.cluster import Cluster
 
 NAMESPACE = "default"
-FIXTURE_PODS = ("quiet-pod", "chatty-pod", "never-starts")
+FIXTURE_PODS = ("quiet-pod", "chatty-pod", "never-starts", "crashloop-pod")
 NOLOG_SERVICE_ACCOUNT = "triage-agent-nolog"
 NOEVENTS_SERVICE_ACCOUNT = "triage-agent-noevents"
 NONAMESPACES_SERVICE_ACCOUNT = "triage-agent-nonamespaces"
 
+# The hint is two BARE lines rather than one `&&` chain so it can be pasted straight into a shell
+# that does not accept chaining. Only the two pods that can ever be Ready are waited on:
+# `never-starts` is unpullable by design and `crashloop-pod` is restarting by design, so naming
+# either here would be a 60-second pause ending in a failure that reads like a broken fixture.
 APPLY_HINT = (
-    "kubectl apply -f deploy/fixtures.yaml && "
-    "kubectl wait --for=condition=Ready pod/quiet-pod pod/chatty-pod --timeout=60s"
+    "kubectl apply -f deploy/fixtures.yaml\n"
+    "    kubectl wait --for=condition=Ready pod/quiet-pod pod/chatty-pod --timeout=60s"
 )
 
 
@@ -77,7 +81,7 @@ def cluster(admin_configuration) -> Cluster:
 
 @pytest.fixture(scope="session")
 def fixtures_applied(cluster):
-    """Assert the three fixture pods exist, and say how to create them if they do not.
+    """Assert the four fixture pods exist, and say how to create them if they do not.
 
     Checked once per session rather than per test, so a missing fixture produces one clear skip
     naming the command instead of a dozen identical ones.

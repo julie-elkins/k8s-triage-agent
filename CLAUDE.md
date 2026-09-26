@@ -132,6 +132,45 @@ is a separate signature comparison and a live equivalence test rather than one p
 10. **Pin langgraph by reading the installed version, not from memory.** The first pass here wrote
     `langgraph>=0.6,<0.7` and resolved a whole major behind without any error; 1.2.12 is current and
     pairs with `langgraph-checkpoint-sqlite` **3.x**, a separately versioned distribution.
+11. **`phase` says `Running` for the whole life of a container that has never once stayed up**, and
+    `container_states` **flickers**: `CrashLoopBackOff` while the kubelet sits out the backoff,
+    `Error` for the moment after each restart. `Error` is not in `BROKEN_WAITING_REASONS`, so at a
+    randomly sampled instant the only positive evidence may be the restart count — which is why that
+    branch is load-bearing and why no test here asserts a single sampled reason string. MEASURED on
+    `crashloop-pod`, k3s 1.34, 2026-09-26.
+12. **`crashloop-pod` is the one fixture with `restartPolicy: Always`, and that is not incidental.**
+    Under `Never` a container exiting 1 goes to phase `Failed` with `restartCount` 0 — no crash loop,
+    no `CrashLoopBackOff`, nothing for the incident tests to find.
+13. **A SAMPLE PRESENTED WITHOUT ITS DENOMINATOR IS A CLAIM ABOUT THE WHOLE.** This is the same
+    absence-vs-zero rule one level up, and phase 4 found it four times: the report showed
+    `events[-3:]` (dropping the one `Warning` on a restarting pod), `splitlines()[-1]` of the log
+    (dropping the `FATAL` line on about half of all runs, since stdout and stderr interleave by flush
+    order), a namespace-wide `top_pods` result as evidence about one pod that was not in it, and —
+    in the test gate itself — a pass count from `grep -c PASSED` that a printing test silently
+    undercounts. Every sample rendered anywhere now carries `N of M`, and the numerator is asserted
+    as well as the denominator. Choosing which items to keep goes **by index, never by value**: two
+    events can carry byte-identical text and a value filter collapses them.
+14. **Kubernetes EXPIRES events (`--event-ttl`, default 1h), so "no events" means two things.** An
+    empty event list was withheld on unconditionally, which made `NO_PROBLEM_FOUND` unreachable for
+    every pod older than an hour — nearly all of them in a real cluster. It surfaced only because the
+    fixtures happened to be 62 minutes old: the suite was green for the first hour after every apply,
+    so what it had was a passing **window**, not a passing property. `diagnose` now dates the pod from
+    `fields["start_time"]`; expiry explains an old pod's silence, nothing explains a young one's, and
+    an undateable pod is a **third answer** rather than a default. The TTL is an assumption, not a
+    measurement — the flag is on the control plane and this agent's Role is namespaced — so both
+    branches print the figure they used.
+15. **A hedge that fires on every pod carries no information.** `NO_PROBLEM_FOUND` was unreachable
+    twice over, once via gotcha 14 and once because `describe_pod` lists a field it read and found
+    UNSET in `fields_unavailable` (deliberate; a live test pins it) while the join withheld on every
+    entry — and `image_pull_secrets` and `owner` are unset on every plain pod. Derive the distinction
+    from the contract's own structure, `set(fields_read) - set(fields)`, never by matching the reason
+    prose. Note that the opposite mistake — trusting `fields_unavailable` wholesale — is
+    behaviourally invisible against any real pod and survived the entire live suite; only a
+    hand-built stub pair separates them.
+16. **`cli.py` prints freely and `server.py` must never be able to reach it**, directly or
+    transitively, because stdout IS the MCP transport (gotcha 5). Pinned by a subprocess test against
+    `sys.modules` rather than by reading import lines — the hazard is a shared helper pulled in two
+    levels down, which an AST check on `server.py` passes happily.
 
 ## Tests
 
@@ -179,9 +218,21 @@ downgrade), `tests/test_toolbelt_equivalence.py` (live; both belts must agree), 
 cannot produce on demand, via a fake portal). `tests/stub_toolbelt.py` is the scripted belt the
 graph tests share — its `RAISE` sentinel is how a branch is made to fail.
 
-The floors in `run-tests.sh` are a **collection check, not a coverage target**: 135 live and 100
-offline against a measured 143 and 108. Raise them when a phase lands, not per test — a floor pinned
+The phase 4 files: `tests/test_live_incident.py` (the planted incident end to end, the flicker, the
+kubelet reason strings, the event tail, the two verdict regressions, and the labelled corpus with its
+trivial baseline) and `tests/test_cli.py` (credential-free; the gate's absent default, decision
+provenance, and the server-must-not-import-the-CLI subprocess check).
+
+The floors in `run-tests.sh` are a **collection check, not a coverage target**: 151 live and 110
+offline against a measured 163 and 120. Raise them when a phase lands, not per test — a floor pinned
 to the exact count trains the next person to bump the number without reading why it is there.
+
+**Both counts come from pytest's own summary line, and that is a fix rather than a preference.** The
+gate used to count `^tests/.* PASSED` result lines and undercounted by exactly one, because a test
+that writes to the real stdout (the corpus table, via `capsys.disabled()`) pushes its own ` PASSED`
+onto a line that no longer starts with the nodeid. Undercounting passes fails CLOSED and is merely
+confusing; **the identical bug on the skip grep fails OPEN**, and "0 skipped" over a suite whose
+absence proofs did not run is the one result this script exists to refuse. Never count `-v` lines here.
 
 ## Things not to do here
 

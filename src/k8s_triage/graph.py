@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import operator
+from datetime import datetime, timezone
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -33,6 +34,7 @@ from langgraph.types import interrupt
 
 from .contracts import (
     DescribeOutcome,
+    DescribeResult,
     Diagnostics,
     Findings,
     HealthVerdict,
@@ -342,6 +344,34 @@ def make_diagnose() -> Any:
     `BROKEN_WAITING_REASONS`, or a non-zero restart count. It is never inferred from a missing
     check, because "I could not read the log" is not evidence of a fault any more than it is
     evidence of health.
+
+    MEASURED 2026-09-26, driving the planted incident for the first time: this node had the failure
+    it exists to prevent, three times, in opposite directions. All three were invisible to the
+    stub-driven tests because a stub's `DescribeResult` carries empty `fields_unavailable`, its
+    metrics carry the target, and its events never expire.
+
+    1. **`NO_PROBLEM_FOUND` was UNREACHABLE against any real pod.** `describe_pod` lists a field it
+       read and found unset in `fields_unavailable` (deliberately -- that dict answers "why have I no
+       value", and a live test pins it), and this node withheld on every entry. Two optional fields
+       are unset on every plain pod, so `withheld` was never empty and a perfectly healthy pod
+       reported CANNOT_SAY. Withholding on determined knowledge is the same error as reporting
+       absence as zero, just inverted, and it is worse than useless: it makes a hedge unfalsifiable,
+       so the hedge stops carrying information.
+    2. **A metrics read that succeeded WITHOUT the target was reported as evidence.** See the comment
+       at that branch.
+    3. **The same defect as 1 with a ONE-HOUR FUSE, and it was found by a clock rather than by a
+       field.** An empty event list was withheld on unconditionally. Kubernetes expires events
+       (`--event-ttl`, default 1h), so every pod in a real cluster older than an hour has none --
+       and a real cluster's pods are mostly weeks old. The fixtures were 62 minutes old when the
+       corpus test went red, which is the only reason this surfaced at all: an hour earlier the
+       identical code was green, so the suite had a passing window rather than a passing property.
+       The fix dates the pod and branches, because expiry EXPLAINS the silence and nothing else
+       does. Withholding for an undateable pod is a third answer, not a default.
+
+    The general lesson, and the reason all three are documented here rather than quietly patched:
+    the stub tests could not have caught any of them, because a stub supplies the shape its author
+    already believed. Only a real cluster produced a pod with unset optional fields, no measurement,
+    and -- after an hour of sitting there -- no events.
     """
 
     def diagnose(state: TriageState) -> dict[str, Any]:
@@ -380,10 +410,22 @@ def make_diagnose() -> Any:
         logs = state.get("logs")
         if logs is not None:
             if logs.supports_health_conclusion:
-                shown = logs.text.strip()
+                # NOT `splitlines()[-1]`. MEASURED 2026-09-26 on the planted incident: the container
+                # echoes a startup line to stdout and its fatal line to stderr, the two streams
+                # interleave in whichever order they flushed, and the single last line was the
+                # cheerful one on roughly half of all runs -- so the message naming the actual cause
+                # sat in `logs.text` and never reached the report, nondeterministically. One line of
+                # a log rendered without its line count is a sample presented as the whole thing.
+                lines = logs.text.strip().splitlines()
+                tail = lines[-_LOG_LINES_IN_REPORT:]
                 evidence.append(
                     f"get_pod_logs: {logs.outcome.value}, {logs.bytes_returned} bytes"
-                    + (f", last line {shown.splitlines()[-1]!r}" if shown else ", no output")
+                    + (
+                        f", last {len(tail)} of {len(lines)} line(s): "
+                        + " / ".join(repr(line) for line in tail)
+                        if lines
+                        else ", no output"
+                    )
                 )
                 if logs.truncated:
                     withheld.append(
@@ -406,16 +448,72 @@ def make_diagnose() -> Any:
         if description is not None:
             if description.outcome is DescribeOutcome.DESCRIBED:
                 if description.events:
+                    shown, warnings_omitted = _events_for_report(description.events)
                     evidence.append(
-                        "describe_pod events: " + " | ".join(description.events[-3:])
+                        f"describe_pod events ({len(shown)} of {len(description.events)} shown): "
+                        + " | ".join(shown)
                     )
+                    # `omitted` alone is deliberately NOT withheld on, and the reason is defect 1
+                    # below: every healthy pod has four events (Scheduled, Pulled, Created,
+                    # Started), so hedging on "3 of 4 shown" would make NO_PROBLEM_FOUND
+                    # unreachable again and the hedge unconditional again. Dropping a Normal event
+                    # while every Warning is shown is not a gap. The count goes in the evidence
+                    # line so the list cannot be misread as the whole history, and that is enough.
+                    if warnings_omitted:
+                        withheld.append(
+                            f"{warnings_omitted} Warning event(s) that did not fit: on a pod with "
+                            f"more warnings than the report holds, the ones shown are not "
+                            f"necessarily the ones that matter."
+                        )
+                    if description.events_outcome != "events_read":
+                        withheld.append(
+                            f"Whether the pod's events go back far enough to reach the cause: "
+                            f"events_outcome is {description.events_outcome!r}, so what arrived "
+                            f"here is itself already a tail of a longer history."
+                        )
+                elif description.events_outcome == "no_events_recorded":
+                    # An empty event list has two causes and only ONE of them is a gap -- see
+                    # defect 3 in MEASURED, below. Kubernetes EXPIRES events (the API server's
+                    # `--event-ttl`, default 1h), so a pod that has been up longer than that window
+                    # has none, and it is not hiding anything by having none. A pod YOUNGER than the
+                    # window should still be carrying its Scheduled/Pulled/Created/Started events,
+                    # so an empty list there is unaccounted for and does get withheld on.
+                    age = _pod_age_seconds(description)
+                    if age is None:
+                        withheld.append(
+                            "Whether the pod's events explain the state: it recorded none, and "
+                            "without a start time there is no way to tell events that EXPIRED from "
+                            "events that never happened."
+                        )
+                    elif age < _ASSUMED_EVENT_TTL_SECONDS:
+                        withheld.append(
+                            f"Whether the pod's events explain the state: it recorded none, and at "
+                            f"{int(age)}s old it is younger than the assumed {_ASSUMED_EVENT_TTL_SECONDS}s "
+                            f"event retention window -- so expiry does not account for the silence."
+                        )
+                    else:
+                        evidence.append(
+                            f"describe_pod events: none recorded, and the pod is {int(age)}s old "
+                            f"against an assumed {_ASSUMED_EVENT_TTL_SECONDS}s retention window, so "
+                            f"its early history has EXPIRED rather than been read as empty. Nothing "
+                            f"from the first minutes of this pod's life is in reach of this report."
+                        )
                 elif description.events_outcome != "events_read":
                     withheld.append(
                         f"Whether the pod's events explain the state: events_outcome is "
                         f"{description.events_outcome!r}, so an empty event list here is not "
                         f"evidence there were no events."
                     )
+                # A field that was READ and found to have no value is KNOWLEDGE, not a gap, and
+                # withholding on it was a real defect -- see MEASURED, below. Derive the
+                # distinction from the contract's own structure (`fields_read` minus `fields`,
+                # which is what DescribeResult documents as "read and unset") rather than by
+                # matching the reason prose, which would pin a copy of the string instead of the
+                # property and would drift the moment the wording changed.
+                determined_unset = set(description.fields_read) - set(description.fields)
                 for field, why in description.fields_unavailable.items():
+                    if field in determined_unset:
+                        continue
                     withheld.append(f"Anything depending on {field}: {why}")
             else:
                 withheld.append(
@@ -434,6 +532,22 @@ def make_diagnose() -> Any:
                         or "no pods measured"
                     )
                 )
+                # A SUCCESSFUL namespace-wide metrics read that does not include the TARGET is the
+                # absence-vs-zero trap one level up, and it is the second defect the planted
+                # incident found: the call succeeded, other pods are listed, and nothing said the
+                # pod under investigation had no measurement at all. A reader takes "top_pods:
+                # metrics_returned" beside a list of usage as resource pressure having been
+                # considered for the pod they asked about. metrics-server does not measure a
+                # container that is not currently up, so every crash-looping and every young pod
+                # lands here -- exactly the pods most likely to be under investigation.
+                if target is not None and target not in {u.name for u in metrics.usage}:
+                    withheld.append(
+                        f"Whether resource pressure is involved for {target} specifically: the "
+                        f"namespace metrics read succeeded and returned "
+                        f"{len(metrics.usage)} pod(s), but {target} was NOT among them. A pod whose "
+                        f"container is not currently running is unmeasured, which is not the same "
+                        f"as measured at zero."
+                    )
             else:
                 withheld.append(
                     f"Whether resource pressure is involved: top_pods returned "
@@ -469,6 +583,74 @@ def make_diagnose() -> Any:
         }
 
     return diagnose
+
+
+# The API server's `--event-ttl`, whose documented default is 1h. THIS IS AN ASSUMPTION, NOT A
+# MEASUREMENT, and it cannot be turned into one from here: the flag lives on the control plane and
+# this agent's Role is namespaced, so there is no read that confirms it. It is used only to decide
+# whether an empty event list is EXPLAINED (the pod outlived the window) or UNACCOUNTED FOR (it did
+# not), and both branches print the number they used so a cluster running a different TTL is
+# arguable-with rather than silently wrong. A cluster configured with a shorter one makes this agent
+# withhold less than it should on pods between the real window and this one -- named here because
+# that is the direction that overclaims, and it is the reason the figure is published in the text.
+_ASSUMED_EVENT_TTL_SECONDS = 3600
+
+
+def _pod_age_seconds(description: DescribeResult) -> float | None:
+    """Seconds since the pod started, or None if that cannot be established.
+
+    `None` is a THIRD answer and the caller must branch on it rather than defaulting -- an
+    undateable pod is exactly the case where expired events and absent events cannot be told apart.
+    `start_time` is absent on a pod that has not been scheduled yet, so this is reachable.
+    """
+    raw = description.fields.get("start_time")
+    if not isinstance(raw, str):
+        return None
+    try:
+        started = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
+
+
+_EVENTS_IN_REPORT = 3
+
+# How many log lines the rendered report shows. DESIGN DECISION, not a measurement. Three rather than
+# one because a crashing container's fatal line is often not the last thing written -- stdout and
+# stderr interleave by flush order -- and rather than many because the report is read end to end and a
+# log dump buries the withheld section under it. Both numbers are published with their denominators
+# (`last 3 of 41 line(s)`), which is the part that matters: a sample labelled as a sample is
+# evidence, and the same sample unlabelled is a claim about the whole log.
+_LOG_LINES_IN_REPORT = 3
+
+
+def _events_for_report(events: list[str]) -> tuple[list[str], int]:
+    """Choose which events the report shows. Returns (shown, how many Warnings did not fit).
+
+    WARNINGS FIRST, and that is the whole point of the function existing. MEASURED 2026-09-26 on the
+    planted incident: the previous version was `events[-3:]`, and the three most recent events on a
+    crash-looping pod are the current restart's `Normal Pulled`, `Normal Created` and `Normal
+    Started` -- so the `Warning BackOff` that explains the entire shape was the one event dropped,
+    and the report showed three cheerful Normals with nothing indicating a fourth existed. Worse, it
+    was not even stable: the tool sorts by `lastTimestamp`, which the kubelet keeps updating on the
+    BackOff event, so the same pod sampled twice put the Warning inside the window once and outside
+    it once. A recency window cannot be relied on to keep the one line that matters.
+
+    Order is preserved in the output, because an event list read out of sequence invites a causal
+    story that the timestamps do not support.
+    """
+    # Selected by INDEX, not by value: two events can carry byte-identical text (a container that
+    # fails the same way twice), and a set of strings would silently collapse them into one.
+    warning_positions = [i for i, e in enumerate(events) if e.startswith("Warning")]
+    keep = set(warning_positions[-_EVENTS_IN_REPORT:])
+    for i in reversed(range(len(events))):
+        if len(keep) >= _EVENTS_IN_REPORT:
+            break
+        keep.add(i)
+    shown = [e for i, e in enumerate(events) if i in keep]
+    return shown, max(0, len(warning_positions) - _EVENTS_IN_REPORT)
 
 
 def _broken_reasons(pods: PodListResult | None, target: str | None) -> set[str]:

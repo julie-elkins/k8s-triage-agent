@@ -14,9 +14,10 @@
 # otherwise also be true of a collection error that quietly ran nothing.
 #
 # THE FLOORS ARE A COLLECTION CHECK, NOT A COVERAGE TARGET. Measured 2026-09-26 at the end of phase
-# 3: 143 live / 108 offline. They sit a little under that -- 135 and 100 -- deliberately. Pinned to
-# the exact count they would fail on every commit that adds a test, which trains the next person to
-# raise the number without reading it; far below, they stop catching the failure they exist for,
+# 4: 163 live / 120 offline, against 143 / 108 at the end of phase 3. They sit a little under that --
+# 151 and 110 -- deliberately. Pinned to the exact count they would fail on every commit that adds a
+# test, which trains the next person to raise the number without reading it; far below, they stop
+# catching the failure they exist for,
 # which is a bad import taking out a whole file while the remaining files still report green. Raise
 # them when a phase lands, not per test.
 set -uo pipefail
@@ -59,13 +60,31 @@ if grep -q $'\033\[' "$OUT"; then
   exit 1
 fi
 
-PASSED=$(grep -c '^tests/.* PASSED' "$OUT" || true)
-SKIPPED=$(grep -c '^tests/.* SKIPPED' "$OUT" || true)
-echo "ran: $PASSED passed, $SKIPPED skipped"
+# Both counts come from pytest's own SUMMARY LINE, not from counting `-v` result lines. MEASURED
+# 2026-09-26: the per-line version read `^tests/.* PASSED` and undercounted by exactly one, because a
+# test that writes to the real stdout (the baseline table in test_live_incident.py, via
+# `capsys.disabled()`) pushes its own ` PASSED` onto a line that no longer begins with the nodeid.
+# Undercounting passes fails CLOSED against the floor and is merely confusing. The same bug on the
+# skip grep fails OPEN: a skipped test that had printed would be invisible, and "0 skipped" over a
+# suite whose absence proofs did not run is precisely the result this script exists to refuse. The
+# colourisation guard above is what makes parsing this line safe.
+SUMMARY=$(grep -E '^=+ .*(passed|failed|no tests ran)' "$OUT" | tail -1)
+PASSED=$(printf '%s' "$SUMMARY" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' || true)
+SKIPPED=$(printf '%s' "$SUMMARY" | grep -oE '[0-9]+ skipped' | grep -oE '[0-9]+' || true)
+PASSED=${PASSED:-0}
+SKIPPED=${SKIPPED:-0}
+echo "ran: $PASSED passed, $SKIPPED skipped   (from: ${SUMMARY:-<no summary line found>})"
+
+# A missing summary line would leave both counts at 0 and read as "collection broke", which is the
+# right direction, but say so rather than letting the floor message explain it wrongly.
+if [[ -z "$SUMMARY" ]]; then
+  echo "FAIL: pytest printed no summary line, so neither count could be read."
+  exit 1
+fi
 
 if [[ $OFFLINE -eq 1 ]]; then
-  if [[ $PASSED -lt 100 ]]; then
-    echo "FAIL: only $PASSED tests ran offline; expected at least 100. Collection may have broken."
+  if [[ $PASSED -lt 110 ]]; then
+    echo "FAIL: only $PASSED tests ran offline; expected at least 110. Collection may have broken."
     exit 1
   fi
   if [[ $SKIPPED -eq 0 ]]; then
@@ -78,14 +97,16 @@ fi
 
 if [[ $SKIPPED -ne 0 ]]; then
   echo "FAIL: $SKIPPED test(s) skipped in a full run. A skipped absence test is not a passing one."
-  grep '^tests/.* SKIPPED' "$OUT" | sed 's/^/  /'
+  # From the -ra summary block, which carries the REASON, and which a printing test cannot push
+  # off its own line the way it can the inline `-v` result.
+  grep -E '^SKIPPED \[' "$OUT" | sed 's/^/  /'
   echo
   echo "Reasons are printed in the -ra summary above. Usually: apply the deploy/ manifests."
   exit 1
 fi
 
-if [[ $PASSED -lt 135 ]]; then
-  echo "FAIL: only $PASSED tests ran; expected at least 135. Collection may have broken."
+if [[ $PASSED -lt 151 ]]; then
+  echo "FAIL: only $PASSED tests ran; expected at least 151. Collection may have broken."
   exit 1
 fi
 

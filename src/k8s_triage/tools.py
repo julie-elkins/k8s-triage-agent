@@ -387,6 +387,12 @@ _DESCRIBE_FIELDS = [
     "containers", "container_states", "conditions", "image_pull_secrets", "owner",
 ]
 
+# How many of a pod's events to carry back. DESIGN DECISION, not a measurement: a pod being triaged
+# has tens of events and the payload is read by a model, so the whole history is neither affordable
+# nor useful. 20 is enough to hold a scheduling attempt plus several restarts. The number matters
+# less than the fact that exceeding it changes `events_outcome`, so the truncation is never silent.
+_EVENT_TAIL = 20
+
 
 def describe_pod(cluster: Cluster, pod: str, namespace: str = "default") -> DescribeResult:
     """Read a pod's spec/status plus its event tail, recording which fields were READ.
@@ -471,11 +477,21 @@ def describe_pod(cluster: Cluster, pod: str, namespace: str = "default") -> Desc
         events_outcome = "forbidden" if events_result.is_forbidden else f"error_{events_result.status}"
         unavailable["events"] = f"event read failed with {events_result.status}"
     else:
-        events = [
+        ordered = [
             f"{e.type} {e.reason}: {e.message}" for e in
             sorted(events_result.items, key=lambda e: e.last_timestamp or e.event_time or 0)
-        ][-20:]
-        events_outcome = "events_read" if events else "no_events_recorded"
+        ]
+        events = ordered[-_EVENT_TAIL:]
+        # A TAIL IS A TRUNCATION, and it needs its own outcome rather than passing for a complete
+        # read. Otherwise a caller shown 20 events cannot tell them from all the events there were,
+        # and on a pod with a long history the earliest -- the ones nearest the cause -- are the ones
+        # dropped. Same shape as `LogReadResult.truncated`, which is where the idea comes from.
+        if not events:
+            events_outcome = "no_events_recorded"
+        elif len(ordered) > len(events):
+            events_outcome = "events_read_tail_only"
+        else:
+            events_outcome = "events_read"
 
     warnings = []
     if events_outcome == "forbidden":
@@ -483,6 +499,13 @@ def describe_pod(cluster: Cluster, pod: str, namespace: str = "default") -> Desc
             "The EVENT TAIL was refused while the pod itself read fine. An empty event list here "
             "is a permission fact. For a pod that cannot pull its image the reason lives ONLY in "
             "the events, so this result cannot rule that out."
+        )
+    if events_outcome == "events_read_tail_only":
+        warnings.append(
+            f"Only the {_EVENT_TAIL} most recent events are here; the pod has "
+            f"{len(events_result.items)}. The EARLIEST events were dropped, and on a pod with a long "
+            f"history those are the ones nearest the cause. Do not read this list as the whole "
+            f"history."
         )
     if events_outcome == "no_events_recorded":
         warnings.append(

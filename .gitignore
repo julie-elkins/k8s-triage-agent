@@ -8,3 +8,9 @@ dist/
 build/
 *.egg-info/
 .DS_Store
+
+# The CLI's sqlite checkpoint file (`--db`, default `.triage-checkpoints.sqlite`). Ignored rather
+# than committed because it holds a real run's state against a real cluster -- pod names, log lines
+# and events from whatever namespace it was pointed at. Deleting it loses resumability only.
+.triage-checkpoints.sqlite
+.triage-checkpoints.sqlite-*
