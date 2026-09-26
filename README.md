@@ -3,9 +3,12 @@
 A read-only Kubernetes triage agent built on LangGraph, whose design goal is **reporting what it
 could not check**.
 
-> **Status: in progress.** The RBAC ceiling and the four read-only tools are done, with their
-> absence tests and a stdio protocol test (phases 1–2 of 6). The graph is not built yet. Nothing
-> here has run in production, and the README will say so until it has.
+> **Status: in progress.** The RBAC ceiling, the four read-only tools and the LangGraph graph are
+> done, with their absence tests, a stdio protocol test, a checkpointer and a human approval gate
+> (phases 1–3 of 6). It has not yet been driven against a deliberately planted incident, and its
+> accuracy has no measured floor — both are later phases, and until they land the claim here is
+> about the *shape* of the answer, not its hit rate. Nothing here has run in production, and the
+> README will say so until it has.
 
 ## The problem it is actually about
 
@@ -60,8 +63,8 @@ edit that widens the ceiling fails before it is ever applied.
 ## Findings that changed the code
 
 Each of these was measured, and each one moved a line. They are here rather than in a commit message
-because every one of them is a trap the next person walks into, and in all four cases **the wrong
-answer is the reassuring one**.
+because every one of them is a trap the next person walks into, and in every case **the wrong answer
+is the reassuring one**.
 
 ### `kubectl auth can-i get pods/log` answers `yes` to a subject that cannot read logs
 
@@ -139,6 +142,50 @@ reading:
 One more, from the test dependencies: **`pytest-anyio` on PyPI is a placeholder at version 0.0.0**
 that installs no plugin, so `@pytest.mark.anyio` tests are collected and silently never run. anyio
 ships its own pytest plugin; depend on `anyio` and define an `anyio_backend` fixture.
+
+### A checkpoint turns a Pydantic contract back into a plain dict, and says nothing
+
+Measured 2026-09-26 against langgraph 1.2.12. Under `LANGGRAPH_STRICT_MSGPACK=true` — which
+langgraph's own deprecation warning names as the coming default — a model written into graph state
+comes back from the checkpointer as a `dict`:
+
+```python
+restored = serde.loads_typed(serde.dumps_typed({"v": pod_list_result}))["v"]
+type(restored)                       # -> dict, not PodListResult
+restored.confirms_the_namespace_exists   # AttributeError
+len(restored["pods"])                # works fine -- and is the branch this project forbids
+```
+
+No exception, no warning at the point of use. The derived properties this entire design rests on —
+`supports_health_conclusion`, `confirms_the_namespace_exists` — simply cease to exist, and what is
+left behind is a shape that supports exactly the length check the contracts were built to make
+impossible. **The project's own failure mode, arriving through the framework rather than through
+the code.** It is silent, and it only appears on the resumed half of a run, so a single-pass test
+never sees it.
+
+The fix is `JsonPlusSerializer(allowed_msgpack_modules=...)`, and **the fix has the same silent
+failure mode as the defect**, which is the part worth writing down. `[("k8s_triage.contracts",)]`
+— the reading the parameter name invites — is accepted without complaint and blocks every type
+anyway. What works is `(module, qualname)` pairs, or the class objects themselves, which is what
+`checkpointing.py` passes: a class cannot drift out of step with its own name. The allowlist is
+*discovered* from the module rather than hand-listed, because a hand-listed one fails silently the
+first time a model is added, and there is a test asserting the wrong shape is still wrong.
+
+### The interrupted node runs again from its first line
+
+Measured 2026-09-26 against langgraph 1.2.12. On `Command(resume=...)`, nodes that completed before
+the interrupt are restored and **not** re-executed — but the node that interrupted replays from the
+top. A counter in a three-node probe graph read `['a', 'gate']` at the pause and
+`['a', 'gate', 'gate', 'after']` after the resume; partial reducer writes from the first attempt are
+discarded.
+
+So anything above `interrupt()` happens twice per approval. On a read-only surface that is merely
+wasteful. The moment phase 5 puts a mutating tool below the gate it is a double-scale — and a
+single-run test cannot see it, because it executes the node once. `human_gate` therefore contains
+nothing but the `interrupt()` call, which is enforced by a test over the parsed AST rather than
+argued in a comment. An earlier version of that test grepped the function body for `"cluster"` and
+failed on the word appearing in the interrupt payload's own prose; a denylist of names cannot tell a
+call from a sentence, so it is an allowlist over `ast.Call` nodes.
 
 ## The four tools
 
@@ -244,6 +291,106 @@ easily misread:
 `cpu: "0"` is the API server's own string, kept unparsed on purpose: `1m` CPU and `1` CPU differ by
 a factor of a thousand, and a parser is one more place to lose that.
 
+## The graph
+
+```
+        START
+          │
+        intake ──────────────────── halted ──┐   no cluster call is made before this point
+          │                                  │
+    resolve_target  (get_pods) ── halted ────┤   UPSTREAM: if this fails, the run STOPS
+          │                                  │
+    ┌─────┼─────┐                            │   LATERAL: a branch that fails names its
+    │     │     │                            │   section unavailable; the others still report
+describe logs  top_pods                      │
+    │     │     │                            │
+    └─────┼─────┘                            │
+       diagnose   ← the JOIN, and the only node allowed to reach a conclusion
+          │                                  │
+   present_findings ◄────────────────────────┘
+          │
+      human_gate   ← interrupt(); a halted run never reaches it
+          │
+    act_on_decision   ← where remediation WOULD go. There is no mutating tool yet.
+          │
+         END
+```
+
+`src/k8s_triage/graph.py` is deliberately the least interesting file here — the documented shapes,
+nothing clever, so a reviewer who knows LangGraph can read it in one pass and spend their attention
+on `contracts.py`. The topology above is asserted from `compiled.get_graph()` in
+`tests/test_orchestration.py`, not trusted from this drawing.
+
+**Three things in it are decisions rather than plumbing.**
+
+*The fan-out is three-way, not four.* The four tools are not peers: `describe_pod` and
+`get_pod_logs` take a pod name, and `get_pods` is the only tool that reports which pod names exist.
+Fanning all four out would let a branch describe a pod before anything had established it was real —
+and a guessed-but-resolving pod name returns a genuine record belonging to something else, so the
+reply looks entirely successful. `get_pods` **is** the resolve step. `top_pods` is namespace-scoped
+and could technically run alongside it; it stays in the fan-out, because if the namespace turns out
+to be a typo then a measurement of it is not a partial result worth keeping.
+
+*Upstream stops, lateral continues* — and which one a failure is, is decided by position in the
+graph rather than by severity. An unreadable pod list halts the run and says so, because every
+remaining step needs a pod name. A crashed metrics branch is reported by name in
+`sections_unavailable` and the other two branches still deliver. A pipeline that cannot tell those
+apart has not mapped its dependency graph.
+
+*The verdict is three-valued, and the default is the middle one.*
+
+| verdict | reachable when |
+|---|---|
+| `broken` | positive evidence of a fault was **read** — a waiting reason, or a non-zero restart count |
+| `cannot_say` | **the default.** Some check did not run, or ran and could not be interpreted |
+| `no_problem_found` | **only** when every evidence source both ran and supported a conclusion |
+
+`broken` is tested first and does not consult the withheld list: a seen `CrashLoopBackOff` is not
+downgraded because the metrics branch was unavailable. Only the *absence* of a fault needs complete
+evidence. And `cannot_say` is not an error — a run that reports it has succeeded at the thing this
+project is about.
+
+`Findings` carries a `may_claim_healthy` property that says whether `no_problem_found` was even
+*available*, independently of what was chosen. The acceptance test asserts both: a test that only
+checks the chosen verdict passes on an implementation that got there by luck.
+
+### Running it
+
+The graph takes a `Toolbelt`, and there are two implementations of that one interface.
+`LocalToolbelt` calls the functions in-process. `McpToolbelt` calls **the shipped MCP server** over
+stdio, re-validating each `structuredContent` dict back into its model at the seam — because handing
+the graph a raw dict works right up until `diagnose` asks for `supports_health_conclusion`, and the
+tempting fix at that moment is to re-derive the property in the caller, which is the exact bug the
+contracts exist to prevent.
+
+`tests/test_toolbelt_equivalence.py` requires the two to agree, which is the only test in the
+repository that can catch a tool whose MCP wrapper drifted from its Python signature —
+`test_protocol.py` checks the published *schema*, and this checks the *answer*. Without it the
+server would be an artifact the project's own agent does not use, which is the first thing a
+reviewer should ask about.
+
+```python
+from k8s_triage.checkpointing import sqlite_checkpointer
+from k8s_triage.graph import compile_graph, initial_state
+from k8s_triage.toolbelt import LocalToolbelt
+from k8s_triage.cluster import Cluster
+from langgraph.types import Command
+
+config = {"configurable": {"thread_id": "incident-4417"}}
+with sqlite_checkpointer("runs.sqlite") as saver:
+    app = compile_graph(LocalToolbelt(Cluster()), saver)
+    app.invoke(initial_state("pod will not start", "default"), config)
+    print(app.get_state(config).values["report"])   # paused at human_gate
+    app.invoke(Command(resume=True), config)        # or resume="decline"
+```
+
+The checkpointer is a required argument with no default: `interrupt()` needs one, and without it the
+failure is at run time rather than at compile time. Making it mandatory converts that into a
+signature. With `sqlite_checkpointer` the resume can happen in a **different process** — there is a
+test that proves it by recording the first process's pid in state and finding it in the report the
+second process emits, which is the only honest form of "provably the same run". A same-process
+resume cannot distinguish a restored checkpoint from a graph that simply kept going.
+
 ## Reproducing the cluster
 
 Needs a container runtime — [Finch](https://github.com/runfinch/finch) or Docker. Substitute
@@ -280,12 +427,31 @@ Apply the fixtures from that file rather than with `kubectl run`, which names th
 the pod: the tests assert container names, and hand-made pods drift from the committed manifest
 silently. Do not `kubectl wait` on `never-starts` — it is *supposed* never to become ready.
 
+**Then wait for the first metrics scrape before running the suite.** A pod younger than
+metrics-server's scrape interval is absent from `top_pods` entirely rather than reported at zero,
+which is correct behaviour and is exactly what `NO_PODS_MEASURED` documents — so running the suite
+immediately after the apply above fails one live test for a reason that is not a defect:
+
+```sh
+kubectl top pods   # repeat until quiet-pod and chatty-pod both appear (~60s on this cluster)
+```
+
+The fixtures also have a **shelf life**. `quiet-pod` and `chatty-pod` run `sleep 3600` under
+`restartPolicy: Never`, so about an hour after the apply they are `Completed` and the live absence
+tests start failing on fixture age rather than on code. Re-apply, wait for the scrape, and read the
+pod ages before believing a red run:
+
+```sh
+kubectl delete -f deploy/fixtures.yaml
+kubectl apply -f deploy/fixtures.yaml
+```
+
 ## Tests
 
 ```sh
 uv sync --extra dev
-./scripts/run-tests.sh            # needs a cluster; 80 tests, 0 skipped
-./scripts/run-tests.sh --offline  # no cluster; 53 run, 27 skip with reasons
+./scripts/run-tests.sh            # needs a cluster; 143 tests, 0 skipped
+./scripts/run-tests.sh --offline  # no cluster; 108 run, 35 skip with reasons
 ```
 
 **Run the script, not bare `pytest`.** A green `pytest` here can mean the absence tests never ran:
@@ -300,9 +466,13 @@ I/O, which is a real property of the tools rather than a testing convenience, an
 subprocess over stdio with `KUBECONFIG` and `HOME` pointed at paths that do not exist, and asserts
 that it cannot reach a cluster before asserting that it refuses anyway.
 
-Mutation coverage is a harness outside the repo (26 mutants at the time of writing, each one
-collapsing a single absence distinction). It is not committed here because it rewrites `src/` in
-place; what *is* committed is that the tree must be clean when it finishes.
+Mutation coverage is two harnesses outside the repo (26 mutants for the tools, 37 for the graph and
+the checkpointer, all killed). They are not committed here because they rewrite `src/` in place; what each one
+checks at the end is that `src/` is byte-identical to where it started. They are deliberately
+separate: the tool mutants collapse a distinction *inside* one call, the graph mutants collapse one
+in the **join** — a section that was never read reported as a section that was read and found clean.
+That second failure is invisible to every per-tool test, because every tool involved returned
+exactly what it was asked for.
 
 ## Scope, honestly
 

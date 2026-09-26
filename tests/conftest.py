@@ -14,7 +14,9 @@ summary, because a live suite that silently skipped is indistinguishable from on
 
 from __future__ import annotations
 
+import os
 import subprocess
+from pathlib import Path
 
 import pytest
 from kubernetes import client, config
@@ -177,3 +179,27 @@ def read_log_status(cluster: Cluster, pod: str) -> int | None:
     except ApiException as exc:
         return exc.status
     return 200
+
+
+@pytest.fixture(scope="session")
+def kubeconfig_path(admin_configuration) -> str:
+    """The kubeconfig file the MCP server subprocess must be pointed at.
+
+    Depends on `admin_configuration` so a missing cluster produces that fixture's one clear skip
+    rather than a second, differently-worded one. Resolved EXPLICITLY rather than left to the
+    subprocess's own default: a server that silently fell back to `~/.kube/config`, or to an
+    in-cluster config, would answer about a DIFFERENT cluster, and the equivalence test would then
+    report agreement about nothing. `KUBECONFIG` may legitimately hold several
+    colon-separated paths, and the client merges them, so the variable is passed through whole
+    rather than split -- picking the first entry would quietly change which cluster is meant.
+    """
+    explicit = os.environ.get("KUBECONFIG")
+    if explicit:
+        return explicit
+    default = Path.home() / ".kube" / "config"
+    if not default.exists():
+        pytest.skip(
+            "KUBECONFIG is unset and ~/.kube/config does not exist, so the server subprocess "
+            "cannot be pointed at the same cluster as the in-process client."
+        )
+    return str(default)

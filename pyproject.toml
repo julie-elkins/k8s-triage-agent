@@ -10,17 +10,25 @@ dependencies = [
   "kubernetes>=36,<37",
   "pydantic>=2,<3",
   "mcp>=1,<2",
+  # A main dependency since phase 3, not a dev one: `mcp_toolbelt.py` ships, and it drives the
+  # async MCP client from sync graph nodes via `anyio.from_thread.start_blocking_portal`. It also
+  # arrives transitively through `mcp`, but depending on a transitive dependency by accident is how
+  # a working import disappears in someone else's minor release.
+  "anyio>=4,<5",
+  "langgraph>=1,<2",
+  # A SEPARATE distribution from langgraph, whose major version moves independently: langgraph
+  # 1.2.12 pairs with langgraph-checkpoint-sqlite 3.1.1. The first pass here wrote `langgraph
+  # >=0.6,<0.7` from memory and silently resolved a whole major behind -- which is exactly why the
+  # rule is to check the installed version rather than recall it.
+  "langgraph-checkpoint-sqlite>=3,<4",
 ]
-
-# LangGraph is added in Phase 3, the phase that first needs it, pinned then against what is
-# actually installed. Declaring it now would pin a guess.
 
 [project.optional-dependencies]
 dev = [
-  # anyio ships its OWN pytest plugin, which is what `@pytest.mark.anyio` in tests/test_protocol.py
-  # uses. There is a `pytest-anyio` on PyPI at version 0.0.0 -- it is a placeholder, installs no
-  # plugin, and adding it makes the async tests silently fail to run rather than error.
-  "anyio>=4,<5",
+  # anyio's OWN pytest plugin is what `@pytest.mark.anyio` in tests/test_protocol.py uses; the
+  # dependency itself has moved up to the main list. There is a `pytest-anyio` on PyPI at version
+  # 0.0.0 -- it is a placeholder, installs no plugin, and adding it makes the async tests silently
+  # fail to run rather than error. Do not add it.
   "pytest>=8,<9",
   "pyyaml>=6,<7",
 ]

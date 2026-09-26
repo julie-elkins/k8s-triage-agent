@@ -12,6 +12,13 @@
 #
 # The offline mode still asserts a floor on how many tests ran, because "--offline passed" would
 # otherwise also be true of a collection error that quietly ran nothing.
+#
+# THE FLOORS ARE A COLLECTION CHECK, NOT A COVERAGE TARGET. Measured 2026-09-26 at the end of phase
+# 3: 143 live / 108 offline. They sit a little under that -- 135 and 100 -- deliberately. Pinned to
+# the exact count they would fail on every commit that adds a test, which trains the next person to
+# raise the number without reading it; far below, they stop catching the failure they exist for,
+# which is a bad import taking out a whole file while the remaining files still report green. Raise
+# them when a phase lands, not per test.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -57,8 +64,8 @@ SKIPPED=$(grep -c '^tests/.* SKIPPED' "$OUT" || true)
 echo "ran: $PASSED passed, $SKIPPED skipped"
 
 if [[ $OFFLINE -eq 1 ]]; then
-  if [[ $PASSED -lt 30 ]]; then
-    echo "FAIL: only $PASSED tests ran offline; expected at least 30. Collection may have broken."
+  if [[ $PASSED -lt 100 ]]; then
+    echo "FAIL: only $PASSED tests ran offline; expected at least 100. Collection may have broken."
     exit 1
   fi
   if [[ $SKIPPED -eq 0 ]]; then
@@ -77,8 +84,8 @@ if [[ $SKIPPED -ne 0 ]]; then
   exit 1
 fi
 
-if [[ $PASSED -lt 60 ]]; then
-  echo "FAIL: only $PASSED tests ran; expected at least 60. Collection may have broken."
+if [[ $PASSED -lt 135 ]]; then
+  echo "FAIL: only $PASSED tests ran; expected at least 135. Collection may have broken."
   exit 1
 fi
 

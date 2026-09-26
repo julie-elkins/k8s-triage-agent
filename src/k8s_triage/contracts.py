@@ -265,3 +265,87 @@ class MetricsResult(BaseModel):
         treatment rather than a comment.
         """
         return self.outcome in {MetricsOutcome.METRICS_RETURNED, MetricsOutcome.NO_PODS_MEASURED}
+
+
+# --------------------------------------------------------------------------------------------
+# The graph's own contract -- the output of the JOIN
+# --------------------------------------------------------------------------------------------
+# Everything above is a TOOL result. `Findings` is what the `diagnose` node produces after
+# reading all of them, and it lives here for one reason: it is the place the four outcome enums
+# above finally have to be ACTED on, so a caller reading this file sees both the distinctions and
+# the one decision they exist to protect.
+
+
+class HealthVerdict(str, Enum):
+    """The answer, and the reason the middle value is the DEFAULT rather than the fallback.
+
+    A triage agent has two ways to be wrong and only one of them gets noticed. Missing a fault is
+    embarrassing; declaring a broken workload healthy because the evidence that would have shown
+    the fault was unreadable is the failure this whole project is about. So there is no boolean
+    here: "no problem found" and "cannot say" are different answers, and the second is what you get
+    unless every check that could have changed the verdict actually ran.
+    """
+
+    BROKEN = "broken"
+    """Positive evidence of a fault was READ -- a crash-looping container, a pull failure, a
+    non-zero exit. This is a claim about something seen, not about an absence."""
+
+    NO_PROBLEM_FOUND = "no_problem_found"
+    """Every check that could have revealed a fault ran, was interpretable, and revealed none.
+
+    Reachable ONLY when every evidence source supports a conclusion -- see
+    `LogReadResult.supports_health_conclusion` and
+    `MetricsResult.supports_resource_health_conclusion`. A refused log read or a container that
+    never started makes this value unavailable no matter how clean everything else looks.
+    """
+
+    CANNOT_SAY = "cannot_say"
+    """A check that could have changed the answer did not run, or ran and could not be interpreted.
+
+    This is the default. It is not an error and must not be rendered as one: it is the honest
+    answer to "is this pod healthy?" when the log was forbidden, and it is strictly more useful
+    than a confident wrong answer because it names the missing permission.
+    """
+
+
+class Findings(BaseModel):
+    """The join's output. Typed, because an untyped handoff fails silently on a shape change.
+
+    Three list fields carry what a single prose report would blur together: `evidence` is what was
+    read, `withheld` is what could NOT be concluded and why, and `sections_unavailable` is which
+    branch of the fan-out did not produce anything. A report built from `evidence` alone reads as
+    complete whatever went missing, which is why the other two are not optional.
+    """
+
+    verdict: HealthVerdict
+    headline: str
+    namespace: str
+    target_pod: str | None = None
+
+    evidence: list[str] = Field(
+        default_factory=list,
+        description="Facts actually READ, each naming its source. Never an inference.",
+    )
+    withheld: list[str] = Field(
+        default_factory=list,
+        description="Conclusions deliberately NOT drawn, each with the reason the evidence could "
+        "not support it. An empty list here is a claim that nothing was withheld, so a node that "
+        "cannot check something must append rather than stay silent.",
+    )
+    sections_unavailable: dict[str, str] = Field(
+        default_factory=dict,
+        description="Fan-out section name -> why it produced nothing. A failed lateral branch is "
+        "named here and its conclusions withheld; it is never defaulted to a clean result.",
+    )
+    diagnostics: Diagnostics
+
+    @property
+    def may_claim_healthy(self) -> bool:
+        """Whether `NO_PROBLEM_FOUND` was even available, independent of what was chosen.
+
+        Kept separate from `verdict` so a test can assert the STRONGER property: not merely that
+        the agent said `CANNOT_SAY`, but that saying `NO_PROBLEM_FOUND` was structurally
+        impossible. Asserting only the chosen value passes on an implementation that got there by
+        luck.
+        """
+        return not self.withheld and not self.sections_unavailable

@@ -45,6 +45,47 @@ Three derived properties exist so callers do not have to know the enum by heart.
 `get_pods` first is not a style preference. The other three take a pod name, and a guessed name can
 resolve to a real and unrelated pod — the reply then looks entirely successful.
 
+## The graph
+
+`intake → resolve_target → (describe ‖ logs ‖ metrics) → diagnose → present_findings → human_gate →
+act_on_decision`. The README draws it; `tests/test_orchestration.py` asserts it from
+`compiled.get_graph()`, so change the wiring and the topology test tells you.
+
+Four rules, and each one is a decision somebody will otherwise "simplify":
+
+1. **The fan-out is three-way and `get_pods` is the resolve step.** Do not make the four tools peers.
+   Three of them take a pod name and only `get_pods` proves which names exist.
+2. **Upstream stops, lateral continues, and position decides which.** `resolve_target` failing halts
+   the run — everything below needs a pod name. A fan-out branch failing records its section in
+   `sections_unavailable` by name and the run continues. Never let a lateral failure take the run
+   down, and never let an upstream one through.
+3. **`CANNOT_SAY` is the default and is not an error.** `NO_PROBLEM_FOUND` is reachable only when
+   `withheld` is empty; `BROKEN` is tested first and does not consult `withheld`, because positive
+   evidence of a fault stands on its own. Assert `may_claim_healthy` as well as the verdict — a test
+   on the chosen value alone passes on an implementation that got there by luck.
+4. **`human_gate` contains nothing but `interrupt()`.** Not a tidiness rule — see gotcha 8.
+5. **`diagnose` has two nets under a fan-out branch, and the second one can forge the first one's
+   report.** A branch that raises lands in `sections_unavailable` via the reducer; a branch that
+   returns nothing without raising is caught by the join's own absence check. MEASURED while
+   mutation-testing the reducer: with the merge broken so one of two simultaneous failures is
+   dropped, the absence check silently refills the lost section with its generic "produced no result
+   and did not report a failure" reason — so the section list is still complete and the
+   `ConnectionResetError` is gone. **Assert the reason text, never just the section names.** A test
+   on the keys alone passes over a fan-in that loses every reason it was given.
+
+`intake` is the only node forbidden to touch the cluster, which is the graph-level echo of "bounds
+checks run before any I/O": it makes the malformed-input refusal reachable with no cluster at all.
+
+`SECTIONS` names the fan-out branches once so `diagnose` iterates rather than mentioning each by
+hand. That is the difference between a join that reports a missing section and one that reports the
+sections its author remembered. A fourth branch not added there is caught by a test.
+
+The graph takes a `Toolbelt` — `LocalToolbelt` in-process, `McpToolbelt` over stdio to the shipped
+server. Both must satisfy the same protocol and agree on the same cluster; that equivalence test is
+the only thing that catches an MCP wrapper whose signature drifted from its Python one. Note that
+`runtime_checkable` `isinstance` compares **method names only**, not signatures, which is why there
+is a separate signature comparison and a live equivalence test rather than one protocol check.
+
 ## Gotchas, in the order they will bite
 
 1. **`Cluster.read_pod_log` must keep `_preload_content=False` and must keep returning `bytes`.**
@@ -72,6 +113,25 @@ resolve to a real and unrelated pod — the reply then looks entirely successful
    `can-i` on the same line, which is why `deploy/rbac.yaml` does not trip it.
 7. **`kubectl` flag precedence is last-occurrence-wins**, and `--all` in an empty namespace never
    consults the authorizer at all — so a permission probe written that way passes without asking.
+8. **The interrupted node REPLAYS from its first line on resume.** MEASURED against langgraph
+   1.2.12: completed nodes are restored, the interrupted one runs again, and partial reducer writes
+   from the first attempt are discarded. So anything above `interrupt()` happens twice per approval —
+   wasteful now, a double mutation the moment phase 5 adds a write tool, and invisible to any
+   single-run test. `human_gate` is empty for that reason and a test over the parsed AST enforces
+   it with an **allowlist** of permitted calls. Do not replace that with a grep for forbidden words:
+   the first version did, and matched `"cluster"` inside the interrupt payload's own prose.
+9. **A checkpoint round-trip silently downgrades a Pydantic model to a `dict`.** MEASURED under
+   `LANGGRAPH_STRICT_MSGPACK=true`, which langgraph's own warning names as the coming default: no
+   exception, no warning, derived properties gone, and `len(state["pods"]["pods"])` still works —
+   this project's own forbidden branch, arriving through the framework. `checkpointing.py` fixes it
+   with an allowlist **discovered** from `contracts.py` rather than hand-listed, because a
+   hand-listed one fails silently the first time a model is added. The fix has the same silent
+   failure mode as the defect: `allowed_msgpack_modules=[("k8s_triage.contracts",)]` is accepted and
+   blocks everything anyway. Pass class objects or `(module, qualname)` pairs. Also:
+   `SqliteSaver.from_conn_string` takes no `serde`, which is why the connection is built by hand.
+10. **Pin langgraph by reading the installed version, not from memory.** The first pass here wrote
+    `langgraph>=0.6,<0.7` and resolved a whole major behind without any error; 1.2.12 is current and
+    pairs with `langgraph-checkpoint-sqlite` **3.x**, a separately versioned distribution.
 
 ## Tests
 
@@ -94,6 +154,24 @@ ServiceAccount to it and do not copy it into a deployment.
 When adding a test that asserts an absence, check it is actually **reachable** first. The event-refusal
 branch was unreachable against the log-degraded subject and the test silently skipped for as long as
 it took to notice.
+
+**Two ways a red live run is the fixtures, not the code.** Check both before debugging anything:
+`quiet-pod` and `chatty-pod` run `sleep 3600` under `restartPolicy: Never`, so an hour after the
+apply they have `Completed`; and a pod younger than metrics-server's scrape interval is absent from
+`top_pods` altogether, which is what `NO_PODS_MEASURED` documents. Both were hit on 2026-09-26, in
+that order, immediately after re-applying to fix the first. `kubectl get pods` for the ages and
+`kubectl top pods` for the scrape.
+
+The phase 3 files: `tests/test_orchestration.py` (topology, ordering, halts, degradation, the
+verdict acceptance test), `tests/test_checkpointing.py` (resume identity, the replay, the serde
+downgrade), `tests/test_toolbelt_equivalence.py` (live; both belts must agree), and
+`tests/test_mcp_seam.py` (credential-free; the three malformed-wire-reply cases a working server
+cannot produce on demand, via a fake portal). `tests/stub_toolbelt.py` is the scripted belt the
+graph tests share — its `RAISE` sentinel is how a branch is made to fail.
+
+The floors in `run-tests.sh` are a **collection check, not a coverage target**: 135 live and 100
+offline against a measured 143 and 108. Raise them when a phase lands, not per test — a floor pinned
+to the exact count trains the next person to bump the number without reading why it is there.
 
 ## Things not to do here
 
