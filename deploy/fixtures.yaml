@@ -15,6 +15,21 @@
 # name: an unpullable image is the only cheap way to get a pod with no log stream, and it is the
 # outcome most likely to be misreported as healthy silence.
 #
+# THE COMMAND MUST NOT EXIT, and `sleep N` is how that goes wrong. Both running pods block forever
+# on `tail -f /dev/null`. An earlier version ran `sleep 3600`, which under `restartPolicy: Never`
+# means that about an hour after the apply both pods are `Succeeded`/`Completed` and FOUR live tests
+# go red -- three log-outcome assertions plus the `top_pods` one, which requires non-empty usage. The
+# failures name the pod and look exactly like a code regression, and the pod age is the only thing
+# that distinguishes them. Nothing in the suite asserts a terminated pod, so the shelf life bought
+# nothing; it was removed 2026-09-26 rather than documented. Do not reintroduce a bounded `sleep`,
+# and note that busybox's `sleep` does NOT accept `infinity` (that is GNU coreutils) -- which is why
+# this is `tail -f /dev/null` and not the more obvious `sleep infinity`.
+#
+# The metrics SCRAPE DELAY is a different thing and is NOT fixable here: a pod is young immediately
+# after any apply, and a pod younger than metrics-server's scrape interval is absent from `top_pods`
+# entirely. That is correct behaviour -- it is what `NO_PODS_MEASURED` documents -- so the remedy is
+# to wait for the first scrape before running the suite, which the README's apply block does.
+#
 # These are synthetic and disposable. Apply them into a throwaway local cluster, never a shared
 # one -- `never-starts` will retry its pull forever and shows up in anyone's alert on
 # ImagePullBackOff.
@@ -38,7 +53,8 @@ spec:
     - name: quiet
       image: busybox:1.36
       # Writes NOTHING to stdout or stderr. This is the pod whose empty log is honest.
-      args: ["sh", "-c", "sleep 3600"]
+      # `tail -f /dev/null`, NOT `sleep N` -- see THE COMMAND MUST NOT EXIT in the header.
+      args: ["sh", "-c", "tail -f /dev/null"]
 ---
 apiVersion: v1
 kind: Pod
@@ -51,7 +67,8 @@ spec:
   containers:
     - name: chatty
       image: busybox:1.36
-      args: ["sh", "-c", "echo hello from the container; sleep 3600"]
+      # One line, then block forever. See THE COMMAND MUST NOT EXIT in the header.
+      args: ["sh", "-c", "echo hello from the container; tail -f /dev/null"]
 ---
 apiVersion: v1
 kind: Pod

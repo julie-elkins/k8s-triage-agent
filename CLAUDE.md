@@ -155,12 +155,22 @@ When adding a test that asserts an absence, check it is actually **reachable** f
 branch was unreachable against the log-degraded subject and the test silently skipped for as long as
 it took to notice.
 
-**Two ways a red live run is the fixtures, not the code.** Check both before debugging anything:
-`quiet-pod` and `chatty-pod` run `sleep 3600` under `restartPolicy: Never`, so an hour after the
-apply they have `Completed`; and a pod younger than metrics-server's scrape interval is absent from
-`top_pods` altogether, which is what `NO_PODS_MEASURED` documents. Both were hit on 2026-09-26, in
-that order, immediately after re-applying to fix the first. `kubectl get pods` for the ages and
-`kubectl top pods` for the scrape.
+**A red live run is the fixtures, not the code, when a pod is too YOUNG.** A pod younger than
+metrics-server's scrape interval is absent from `top_pods` altogether, which is what
+`NO_PODS_MEASURED` documents; `kubectl top pods` until both running fixtures appear. That one cannot
+be fixed in the manifest — a pod is young right after any apply — so it is documented and waited on.
+
+There used to be a second way, a fixture **shelf life**, and it is worth knowing why it is gone
+rather than just that it is. The two running pods ran `sleep 3600` under `restartPolicy: Never`, so an
+hour after the apply they had `Completed` and four live tests went red naming the pod, indistinguishable
+from a regression except by age. It was documented as a hazard first, on the reasoning that a
+never-exiting fixture would cost an absence proof. That was wrong, and checking took one grep:
+`NO_PODS_MEASURED` is proved against an **absent namespace** (`tests/test_live_absence.py`), every
+`quiet-pod`/`chatty-pod` test needs them `Running`, one of them asserts `result.usage` is non-empty,
+and nothing depended on the value `3600`. The exit behaviour and the scrape interval had been
+conflated. Both pods now block on `tail -f /dev/null`. **The general shape: before documenting a
+defect as a hazard to live with, check what actually depends on the thing you think you would lose** —
+the documentation is the more expensive option when the fix turns out to be one word.
 
 The phase 3 files: `tests/test_orchestration.py` (topology, ordering, halts, degradation, the
 verdict acceptance test), `tests/test_checkpointing.py` (resume identity, the replay, the serde

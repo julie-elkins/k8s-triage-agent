@@ -436,14 +436,28 @@ immediately after the apply above fails one live test for a reason that is not a
 kubectl top pods   # repeat until quiet-pod and chatty-pod both appear (~60s on this cluster)
 ```
 
-The fixtures also have a **shelf life**. `quiet-pod` and `chatty-pod` run `sleep 3600` under
-`restartPolicy: Never`, so about an hour after the apply they are `Completed` and the live absence
-tests start failing on fixture age rather than on code. Re-apply, wait for the scrape, and read the
-pod ages before believing a red run:
+**That wait is documented rather than fixed, and the distinction is worth stating.** A pod is young
+immediately after any apply, whatever it then runs, so no change to the manifest can remove it; the
+only fixes available are waiting or lowering metrics-server's resolution, and the second one would
+mean tuning the cluster so that a test never observes the behaviour the project exists to report.
+The absence is the fixture here.
+
+**A previous version of the fixtures also had a shelf life, and that one WAS a defect.** Both
+running pods used to `sleep 3600` under `restartPolicy: Never`, so about an hour after the apply they
+were `Completed` and four live tests went red — three log-outcome assertions plus the `top_pods` one,
+which requires non-empty usage. The failures named the pod and read as a code regression, with the
+pod age as the only distinguishing evidence. It was first documented as a known hazard on the
+grounds that a long-lived fixture might weaken the absence proofs; that reasoning was wrong.
+`NO_PODS_MEASURED` is proved against an **absent namespace**, not against a young or terminated pod,
+and nothing in the suite asserts a terminated pod at all — so the shelf life was pure cost. The pods
+now block forever on `tail -f /dev/null` and the re-apply step is gone. Do not reintroduce a bounded
+`sleep`; `deploy/fixtures.yaml` says so at more length, including why it is not `sleep infinity`.
+
+Pod ages are still the first thing to read on a red live run, since a deleted or evicted fixture
+produces the same shape:
 
 ```sh
-kubectl delete -f deploy/fixtures.yaml
-kubectl apply -f deploy/fixtures.yaml
+kubectl get pods
 ```
 
 ## Tests
